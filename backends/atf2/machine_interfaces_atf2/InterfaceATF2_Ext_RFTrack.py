@@ -5,8 +5,7 @@ from machine_interfaces.Backend.LogConsole import LogConsole
 from datetime import datetime
 from machine_interfaces.Interfaces.AbstractMachineInterface import AbstractMachineInterface
 from machine_interfaces_atf2.MagKi import load_mag_ki
-# from . import ipbsm_calc
-# from .knobs import KnobSystem
+from . import ipbsm_calc
 from machine_interfaces.Backend.EnergyChangeMethod import EnergyChangeMethod
 
 class InterfaceATF2_Ext_RFTrack(AbstractMachineInterface):
@@ -17,6 +16,7 @@ class InterfaceATF2_Ext_RFTrack(AbstractMachineInterface):
         super().__init__()
         self.sigmaCut = 2.0
         self.log = print
+        self.knobs = None  # The bundled lattice has no matching FF knob segments.
         self.is_simulation = True
         #self.rng = np.random.default_rng(12345) # uncomment for jitter subtraction check
         #self.twiss_path = os.path.join(os.path.dirname(__file__), 'Ext_ATF2', 'ATF2_EXT_FF_v5.2.twiss')
@@ -70,7 +70,6 @@ class InterfaceATF2_Ext_RFTrack(AbstractMachineInterface):
         # Knobs (linear / nonlinear)
         # ----------------------------
 
-        #self.knobs = KnobSystem(self.lattice, p_ref=-self.Pref)
 
         self.kl_per_A = {
             "ZH100RX": 0.0007311, "ZH101RX": 0.0002322, "ZV100RX": 0.0002764, "ZV1X": 0.0003276, "ZX1X": 0.0,
@@ -1078,7 +1077,7 @@ class InterfaceATF2_Ext_RFTrack(AbstractMachineInterface):
     SATO-SAN'S METHODS:
     '''
 
-    def apply_qmag_xyroll(self, names, x_um, y_um, roll_m, wait=True, max_attempts=5, attempt_timeout=30.0, settle_dt=0.5, tol_um=15.0):
+    def apply_qmag_xyroll(self, names, x_um, y_um, roll_m, wait=True, max_attempts=5, attempt_timeout=30.0, settle_dt=0.5, tol_um=15.0, *, tol_roll_rad=15e-6):
         if isinstance(names, str):
             names = [names]
 
@@ -1127,27 +1126,29 @@ class InterfaceATF2_Ext_RFTrack(AbstractMachineInterface):
     # Knobs (linear / nonlinear)
     # ----------------------------
     def get_linear_knob_names(self):
-        return list(self.knobs.linear_matrix.keys())
+        return list(self.knobs.linear_matrix) if self.knobs is not None else []
 
     def get_nonlinear_knob_names(self):
-        return list(self.knobs.nonlinear_matrix.keys())
-
+        return list(self.knobs.nonlinear_matrix) if self.knobs is not None else []
 
     def set_linear_knob(self, knob_name: str, value: float):
+        if knob_name not in self.get_linear_knob_names():
+            raise ValueError(f"Linear knob unavailable on this lattice: {knob_name}")
         self.knobs.set_linear_knob(knob_name, float(value))
         self.knobs.apply()
         self._needs_tracking = True
 
-
     def set_nonlinear_knob(self, knob_name: str, value: float):
+        if knob_name not in self.get_nonlinear_knob_names():
+            raise ValueError(f"Nonlinear knob unavailable on this lattice: {knob_name}")
         self.knobs.set_nonlinear_knob(knob_name, float(value))
         self.knobs.apply()
         self._needs_tracking = True
 
-
     def reset_knobs(self):
-        self.knobs.reset_knobs()
-        self._needs_tracking = True
+        if self.knobs is not None:
+            self.knobs.reset_knobs()
+            self._needs_tracking = True
 
     def get_ipbsm_state(self):
         self.__track_bunch()

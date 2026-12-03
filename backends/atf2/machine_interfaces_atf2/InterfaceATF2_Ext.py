@@ -1,7 +1,7 @@
 import sys, time, math, os, threading, struct, ctypes, subprocess
 import numpy as np
-from epics import PV, ca, caget, caget_many
-from machine_interfaces.Interfaces.AbstractMachineInterface import AbstractMachineInterface
+from epics import PV, caget_many
+from machine_interfaces_atf2.epics_interface import ATF2EpicsInterface
 from collections import defaultdict
 from machine_interfaces_atf2.MagKi import load_mag_ki
 from machine_interfaces.Backend.EnergyChangeMethod import EnergyChangeMethod
@@ -16,7 +16,7 @@ class CurrentDropToZeroError(RuntimeError):
         self.readback = dict(readback or {})
         self.magnets = list(magnets or [])
 
-class InterfaceATF2_Ext(AbstractMachineInterface):
+class InterfaceATF2_Ext(ATF2EpicsInterface):
     def get_name(self):
         return 'ATF2_Ext'
 
@@ -25,6 +25,7 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         # must not load the native tracker into an observation-only policy.
         import RF_Track as rft
         from machine_interfaces_atf2.InterfaceATF2_Ext_RFTrack import InterfaceATF2_Ext_RFTrack
+        super().__init__()
         self.screen_backgrounds = {}
         self.nsamples = nsamples
         self.bpm_sample_interval_s = 0.5
@@ -112,40 +113,13 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         # Subset of BPMs and correctors from the config file
         self.sequence = sequence_filtered
         self.sequence_raw = list(sequence)
-        self.movable_magnets = [string for string in self.sequence_raw if string.upper().startswith(('MQ', 'MS'))]
-        #self.bpms = [string for string in self.sequence if not string.lower().startswith('z')]
-        self.corrs = [string for string in self.sequence if string.lower().startswith('z')]
-        self.qmag_alias_to_canonical = {}
-        for name in self.movable_magnets:
-            self.qmag_alias_to_canonical[name] = name
-        q_aliases = [string for string in self.sequence_raw if string.upper().startswith('Q')]
-        for qname in q_aliases:
-            candidate = f"M{qname}"
-            if candidate in self.movable_magnets:
-                self.qmag_alias_to_canonical[qname] = candidate
-            else:
-                # Keep alias as-is if no canonical counterpart exists.
-                self.qmag_alias_to_canonical[qname] = qname
+        self.movable_magnets = [name for name in self.sequence_raw if name.upper().startswith(("MQ", "MS"))]
+        self.corrs = [name for name in self.sequence if name.lower().startswith("z")]
 
-        # # Index of the selected BPMs in the Epics PV ATF2:monitors
-        # self.bpm_indexes = [index for index, string in enumerate(monitors) if string in self.bpms]
-
-        '''
-           Sato-san's way:
-           BPM order must follow MONITOR_INDEX_TO_NAME, independent from sequence.
-           
-        '''
-        name_to_monitor_index = {name: index for index, name in self.MONITOR_INDEX_TO_NAME.items()}
-        #self.bpms = [element for element in self.sequence if not element.lower().startswith('z') and element in name_to_monitor_index]
-        #self.bpm_indexes = np.array([name_to_monitor_index[name] for name in self.bpms], dtype=int)
+        # The waveform slot order is independent of the lattice order.
         self.bpm_indexes = np.array(sorted(self.MONITOR_INDEX_TO_NAME.keys()), dtype=int)
         self.bpms = [self.MONITOR_INDEX_TO_NAME[i] for i in self.bpm_indexes]
 
-        # Bunch current monitors
-        self.ict_names = [
-            'gun:GUNcharge', 'l0:L0charge', 'linacbt:LNEcharge', 'linacbt:BTMcharge',
-            'ext:EXTcharge', 'linacbt:BTEcharge', 'BIM:DR:nparticles', 'BIM:IP:nparticles'
-        ]
         self.nominal_laser_intensity = nominal_intensity
         self.laser_intensity = PV('RFGun:LaserIntensity1:Read').get()
         self.test_laser_intensity = wfs_intensity
@@ -197,6 +171,8 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         }
         self.zscan_knob_name = "Z scan knob"
         self._zscan_knob_values = {self.zscan_knob_name: 0.0}
+        self._manual_position_origin = None
+        self._manual_current_origin = None
         self._linear_knob_values = {k: 0.0 for k in self.linear_matrix.keys()}
         self._nonlinear_knob_values = {k: 0.0 for k in self.nonlinear_matrix.keys()}
         self._corrector_knob_values = {k: float("nan") for k in self.corrector_knob_pvs.keys()}
@@ -205,25 +181,15 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
             "30": "M30LY",
             "174": "M174LY",
         }
-        for name in self.movable_magnets:
-            self.qmag_alias_to_canonical[name] = name
-        q_aliases = [string for string in self.sequence_raw if string.upper().startswith('Q')]
-        for qname in q_aliases:
-            candidate = f"M{qname}"
-            if candidate in self.movable_magnets:
-                self.qmag_alias_to_canonical[qname] = candidate
-            else:
-                # Keep alias as-is if no canonical counterpart exists.
-                self.qmag_alias_to_canonical[qname] = qname
-        # Prefer Q* aliases in UIs; fallback to canonical names when no alias exists.
-        qm_set = set(q_aliases)
-        if not qm_set:
-            qm_set = set(self.movable_magnets)
-        self.qmags = sorted(qm_set, key=lambda n: self.sequence_raw.index(n) if n in self.sequence_raw else 10 ** 9)
-        self.qmag_pv = {}
-        for alias in self.qmag_alias_to_canonical.keys():
-            # Use the alias itself for mover PVs (e.g. QM16FF:MAG:DES:X).
-            self.qmag_pv[alias] = self._build_qmag_pv_names(alias)
+        mover_names = set(self.movable_magnets)
+        q_aliases = [name for name in self.sequence_raw if name.upper().startswith("Q")]
+        self.qmag_alias_to_canonical = {name: name for name in mover_names}
+        for name in q_aliases:
+            candidate = f"M{name}"
+            self.qmag_alias_to_canonical[name] = candidate if candidate in mover_names else name
+        self.qmags = list(dict.fromkeys(q_aliases or self.movable_magnets))
+        self.qmag_pv = {name: self._build_qmag_pv_names(stem)
+                        for name, stem in self.qmag_alias_to_canonical.items()}
         self.bg_shots = int(bg_shots)
         self.quadrupole_scaling_factor = 0.75
         self._saved_sextupoles_state = None
@@ -371,32 +337,6 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
                 continue
         return [s_pos.get(name, np.nan) for name in names]
 
-    @staticmethod
-    def make_safe_float(value, default = np.nan): #so even if pv returns none, empty array or whatever, interface still works
-        try:
-            if value is None:
-                return float(default)
-            arr = np.asarray(value)
-            if arr.size == 0:
-                return float(default)
-            return float(arr.flat[0])
-        except Exception:
-            return float(default)
-
-    def _wait_for_pv_readback(self, pv_name, target, tolerance=1e-3, timeout=10.0):
-        return self._wait_for_readback(lambda: self.make_safe_float(PV(pv_name).get(), default=np.nan), target, description=pv_name, tolerance=tolerance, timeout=timeout)
-
-    def _valid_pv_value(self, pv_names, default = np.nan):
-        for pv_name in pv_names:
-            try:
-                value = caget(pv_name)
-            except Exception:
-                continue
-            value = self.make_safe_float(value, default = np.nan)
-            if np.isfinite(value):
-                return value
-        return float(default)
-
     def get_movable_magnets_names(self):
         return self.movable_magnets
 
@@ -426,6 +366,11 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
     def _quad_mover_pv_name(self,name):
         return self.qmag_alias_to_canonical.get(name, name)
 
+    def _mover_pvs(self, name):
+        if name not in self.qmag_pv:
+            self.qmag_pv[name] = self._build_qmag_pv_names(name)
+        return self.qmag_pv[name]
+
     def get_quadrupoles(self, names=None, include_pv_names=False):
         if names is None:
             names = self.quadrupoles # quadrupoles names
@@ -442,11 +387,7 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         for name in names:
             current_name = self._quadrupole_current_pv_name(name)
             mover_name = self._quad_mover_pv_name(name)
-            mover_pv = self.qmag_pv.get(mover_name)
-            if mover_pv is None:
-                mover_pv = self._build_qmag_pv_names(mover_name)
-                self.qmag_pv[mover_name] = mover_pv
-            rows.append((current_name, mover_pv))
+            rows.append((current_name, self._mover_pvs(mover_name)))
         pv_names = []
         for current_name, mover_pv in rows:
             pv_names.extend((f"{current_name}:currentWrite", f"{current_name}:current"))
@@ -475,11 +416,15 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         try:
             bdes = np.array([self.current_to_k1l(n, i) for n, i in zip(names, ides)], dtype=float)
             bact = np.array([self.current_to_k1l(n, i) for n, i in zip(names, iact)], dtype=float)
-            self.update_tracking_model_with_clibmagnet(names=names, nominal_bdes_value = bdes, nominal_bact_value = bact)
         except Exception as exc:
             print(f"current to K1 conversion failed for quadrupoles {names}: {exc}")
             bdes = np.array([np.nan for _ in names], dtype=float)
             bact = np.array([np.nan for _ in names], dtype=float)
+        else:
+            try:
+                self.update_tracking_model_with_clibmagnet(names=names, nominal_bdes_value=bdes, nominal_bact_value=bact)
+            except Exception as exc:
+                self.log(f"Could not synchronize quadrupoles with tracking model: {exc}")
 
         data = {
             "names": names,
@@ -495,7 +440,7 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
             "rollact": np.array(rollact, dtype=float),
         }
         if include_pv_names:
-            data["pvs"] = {name: dict(self.qmag_pv[name]) for name in names}
+            data["pvs"] = {name: dict(pvs) for name, (_, pvs) in zip(names, rows)}
         return data
 
     def set_quadrupoles(self, names, values):
@@ -522,7 +467,7 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
     # --- Gaussian Fit ---
     def gaussian(self, x, amplitude, mean, stddev, offset):
         """1D Gaussian function for curve fitting."""
-        return amplitude * np.exp(-((x - mean) / (2 * stddev)) ** 2) + offset
+        return amplitude * np.exp(-0.5 * ((x - mean) / stddev) ** 2) + offset
 
     def plot_otr_analysis_inset(self, ax_main, img_data, title_str, h_factor_um_px=1.0, v_factor_um_px=1.0):
 
@@ -863,9 +808,6 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
 
         return bg_img
 
-    def _pv_readback(self, pv_name):
-        return lambda: self.make_safe_float(PV(pv_name).get(), default=np.nan)
-
     @property
     def dfs_test_energy(self):
         return 1.0 - float(self.energy_frequency_offset_khz) / DR_FREQ / DR_MOMENTUM_COMPACTION
@@ -989,29 +931,6 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
             target_disp_y.append(dy)
         return target_disp_x, target_disp_y
 
-    def get_icts(self, names=None):
-        print("Reading ict's...")
-        charge = []
-        for ict in self.ict_names:
-            pv = PV(f'{ict}')
-            charge.append(pv.get())
-
-        icts = {
-            "names": self.ict_names,
-            "charge": np.array(charge),
-        }
-
-        if isinstance(names, str):
-            names = [names]
-        if names is not None:
-            idx = [i for i, s in enumerate(icts["names"]) if s in names]
-            icts = {
-                "names": [icts["names"][i] for i in idx],
-                "charge": np.asarray(icts["charge"])[idx],
-            }
-
-        return icts
-
     def get_correctors(self, names=None):
         print("Reading correctors' strengths...")
 
@@ -1045,10 +964,12 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         bpm_names = None
         p = PV("ATF2:monitors")
         sample = 0
+        attempts = 0
         while sample < self.nsamples:
+            attempts += 1
             try:
                 print(f"Reading BPM sample {sample + 1}/{self.nsamples}...")
-                raw = np.asarray(p.get(), dtype=float)
+                raw = np.asarray(p.get(timeout=2.0), dtype=float)
                 a = raw.reshape((-1, 10))
                 bpm_indexes = np.array([i for i in self.bpm_indexes if i < a.shape[0]], dtype=int)
 
@@ -1077,6 +998,8 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
                     time.sleep(self.bpm_sample_interval_s)
 
             except Exception as e:
+                if attempts >= 3 * self.nsamples:
+                    raise RuntimeError('ATF2 BPM acquisition failed') from e
                 print(f'An error occurred while reading BPMs: {e}')
                 time.sleep(self.bpm_sample_interval_s)
 
@@ -1137,54 +1060,6 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         self._saved_sextupoles_state = None
         return True
 
-    def _wait_for_magnet_readback(self, magnet, target, tolerance=1e-4, timeout=1.0, poll_interval=0.05):
-        readback_pv = PV(f'{magnet}:currentRead')
-        t0 = time.perf_counter()
-        last_value = np.nan
-        while time.perf_counter() - t0 < timeout:
-            try:
-                last_value = self.make_safe_float(readback_pv.get(), default=np.nan)
-            except Exception:
-                last_value = np.nan
-            if np.isfinite(last_value) and abs(last_value - float(target)) <= tolerance:
-                return True
-            time.sleep(poll_interval)
-        print(
-            f'Warning: {magnet}:currentRead did not reach target {float(target):.6g} '
-            f'within {timeout:.2f}s. Last readback = {last_value:.6g}'
-        )
-        return False
-
-    def set_correctors(self, names, corr_vals):
-        if isinstance(names, str):
-            names = [names]
-        if not isinstance(corr_vals, (list, tuple, np.ndarray)):
-            corr_vals = [corr_vals]
-        if len(names) != len(corr_vals):
-            print('Error: len(names) != len(corr_vals) in set_correctors(names, corr_vals)')
-        def attempt():
-            confirmed = True
-            for corrector, corr_val in zip(names, corr_vals):
-                PV(f'{corrector}:currentWrite').put(corr_val)
-                confirmed &= self._wait_for_magnet_readback(corrector, corr_val)
-            return confirmed
-        return self._retry(attempt, ", ".join(names))
-
-    def vary_correctors(self, names, corr_vals):
-        if isinstance(names, str):
-            names = [names]
-        if not isinstance(corr_vals, (list, tuple, np.ndarray)):
-            corr_vals = [corr_vals]
-        if len(names) != len(corr_vals):
-            print('Error: len(names) != len(corr_vals) in vary_correctors(names, corr_vals)')
-        for corrector, corr_val in zip(names, corr_vals):
-            pv_des = PV(f'{corrector}:currentWrite')
-            curr_val = self.make_safe_float(pv_des.get(), default=np.nan)
-            target = curr_val + float(corr_val)
-            pv_des.put(target)
-            self._wait_for_magnet_readback(corrector, target)
-
-
     '''
     METHODS FROM SATO-SAN'S REPO:
     '''
@@ -1232,149 +1107,30 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         }
 
     def apply_qmag_current(self, names, currents):
-        # cannot be used as se_quadrupoles, because it adds up values,
-        # wouldn't be suitable for a scan
-        if type(currents) is float:
-            currents = np.array([currents])
-        if type(names) == str:
-            names = [names]
-        if len(names) != currents.size:
-            print('Error: len(names) != len(currents) in apply_qmag_current(names, currents)')
-        for qmag, current in zip(names, currents):
-            canonical = self.qmag_alias_to_canonical.get(qmag, qmag)
-            pv_des = PV(f'{canonical}:currentWrite')
-            target = self.make_safe_float(pv_des.get(), default=np.nan) + float(current)
-            pv_des.put(target)
-            self._wait_for_magnet_readback(canonical, target)
+        names = [names] if isinstance(names, str) else names
+        supplies = [self._quadrupole_current_pv_name(name) for name in names]
+        self._vary_magnet_currents(supplies, currents)
 
-    def apply_qmag_xyroll(self, names, x_um, y_um, roll_m, wait=True, max_attempts=5, attempt_timeout=30.0, settle_dt=0.5, tol_um=15.0):
-        if type(names) == str:
-            names = [names]
+    def apply_qmag_xyroll(self, names, x_um, y_um, roll_m, wait=True, max_attempts=5,
+                          attempt_timeout=30.0, settle_dt=0.5, tol_um=15.0, *, tol_roll_rad=15e-6):
+        """Set absolute X/Y [µm] and roll [rad]. wait=False only stages DES."""
+        names = [names] if isinstance(names, str) else list(names)
+        movers = [self._quad_mover_pv_name(name) for name in names]
+        if len(set(movers)) != len(movers):
+            raise ValueError("A mover occurs twice in the same command")
 
-        nmag = len(names)
+        def expand(values):
+            values = np.asarray(values, dtype=float)
+            if values.ndim == 0:
+                return np.full(len(names), values.item())
+            if values.size != len(names):
+                raise ValueError(f"Expected {len(names)} mover targets, got {values.size}")
+            return values.ravel()
 
-        def _expand(values):
-            if np.isscalar(values):
-                return np.full(nmag, float(values), dtype=float)
-            arr = np.asarray(values, dtype=float).reshape(-1)
-            if arr.size != nmag:
-                raise ValueError(f"Length mismatch in apply_qmag_xyroll: expected {nmag}, got {arr.size}")
-            return arr
-
-        xs = _expand(x_um)
-        ys = _expand(y_um)
-        rolls = _expand(roll_m)
-
-        entries = []
-        for name, x_target, y_target, roll_target in zip(names, xs, ys, rolls):
-            if name not in self.qmag_pv:
-                self.qmag_pv[name] = self._build_qmag_pv_names(name)
-            pv = self.qmag_pv[name]
-            entries.append({
-                "name": name,
-                "pv": pv,
-                "x_target": float(x_target),
-                "y_target": float(y_target),
-                "roll_target": float(roll_target),
-                "last_x": np.nan,
-                "last_y": np.nan,
-                "last_roll": np.nan,
-                "any_timeout": False,
-            })
-
-        for entry in entries:
-            print(
-                f"Moving {entry['name']}: target x={entry['x_target']:.3f}, "
-                f"y={entry['y_target']:.3f}, roll={entry['roll_target']:.6g}"
-            )
-            self._pv_put(entry["pv"]["pv_set_x"], entry["x_target"])
-            self._pv_put(entry["pv"]["pv_set_y"], entry["y_target"])
-            self._pv_put(entry["pv"]["pv_set_roll"], entry["roll_target"])
-
-        if not wait:
-            return
-
-        time.sleep(settle_dt)
-
-        pending = list(entries)
-        attempt = 0
-        while pending and attempt < max_attempts:
-            attempt += 1
-
-            for entry in pending:
-                try:
-                    self._pv_put(entry["pv"]["pv_dotrim"], 1)
-                except Exception:
-                    pass
-            time.sleep(settle_dt)
-
-            deadline = time.time() + float(attempt_timeout)
-            timed_out_names = set()
-            while True:
-                busy = []
-                for entry in pending:
-                    state = int(self._pv_get(entry["pv"]["pv_dotrim"], default=0.0) or 0)
-                    if state != 0:
-                        busy.append(entry)
-                if not busy:
-                    break
-                if time.time() >= deadline:
-                    timed_out_names = {entry["name"] for entry in busy}
-                    for entry in busy:
-                        entry["any_timeout"] = True
-                        try:
-                            self._pv_put(entry["pv"]["pv_dotrim"], 0)
-                        except Exception:
-                            pass
-                    time.sleep(1.0)
-                    break
-                time.sleep(settle_dt)
-
-            next_pending = []
-            for entry in pending:
-                entry["last_x"] = self._pv_get(entry["pv"]["pv_set_mag_x"], default=0.0)
-                entry["last_y"] = self._pv_get(entry["pv"]["pv_set_mag_y"], default=0.0)
-                entry["last_roll"] = self._pv_get(entry["pv"]["pv_set_mag_roll"], default=0.0)
-                settled = (
-                        abs(entry["last_x"] - entry["x_target"]) <= tol_um and
-                        abs(entry["last_y"] - entry["y_target"]) <= tol_um and
-                        abs(entry["last_roll"] - entry["roll_target"]) <= tol_um
-                )
-                if settled:
-                    print(
-                        f"Mover {entry['name']} settled: "
-                        f"x={entry['last_x']:.3f}, y={entry['last_y']:.3f}, roll={entry['last_roll']:.6g}"
-                    )
-                elif entry["name"] not in timed_out_names or attempt < max_attempts:
-                    next_pending.append(entry)
-            pending = next_pending
-
-        for entry in entries:
-            settled = (
-                    abs(entry["last_x"] - entry["x_target"]) <= tol_um and
-                    abs(entry["last_y"] - entry["y_target"]) <= tol_um and
-                    abs(entry["last_roll"] - entry["roll_target"]) <= tol_um
-            )
-            if not settled:
-                if entry["any_timeout"]:
-                    print(
-                        f"[WARN] {entry['name']}: MAG attempt-timeout after {max_attempts} tries "
-                        f"(last x={entry['last_x']}, y={entry['last_y']}, roll={entry['last_roll']}, "
-                        f"target x={entry['x_target']}, y={entry['y_target']}, "
-                        f"roll={entry['roll_target']}, tol={tol_um})"
-                    )
-                else:
-                    print(
-                        f"[WARN] {entry['name']}: did not converge within tolerance "
-                        f"(last x={entry['last_x']}, y={entry['last_y']}, roll={entry['last_roll']}, "
-                        f"target x={entry['x_target']}, y={entry['y_target']}, "
-                        f"roll={entry['roll_target']}, tol={tol_um})"
-                    )
-            else:
-                print(
-                    f"Mover {entry['name']} ready for measurement: "
-                    f"x={entry['last_x']:.3f}, y={entry['last_y']:.3f}, roll={entry['last_roll']:.6g}"
-                )
+        positions = zip(expand(x_um), expand(y_um), expand(roll_m))
+        self._move_magnets(dict(zip(movers, positions)), {"x": tol_um, "y": tol_um, "roll": tol_roll_rad},
+                           timeout=attempt_timeout, poll=settle_dt, settle_dt=settle_dt,
+                           wait=wait, max_attempts=max_attempts, reset_timed_out_trim=True)
 
     def apply_qf1ff_qd0ff(self, qf1_dx, qf1_dy, qf1_droll, qf1_dk1, qd0_dx, qd0_dy, qd0_droll, qd0_dk1):
         q = self.get_quadrupoles(["QF1FF", "QD0FF"])
@@ -1385,11 +1141,13 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
 
         def _target(name, dx, dy, droll):
             idx = by_name[name]
-            x0 = float(q["xdes"][idx]) if np.isfinite(q["xdes"][idx]) else 0.0
-            y0 = float(q["ydes"][idx]) if np.isfinite(q["ydes"][idx]) else 0.0
-            r0 = float(q["rolldes"][idx]) if np.isfinite(q["rolldes"][idx]) else 0.0
+            x0, y0, r0 = (float(q[field][idx]) for field in ("xdes", "ydes", "rolldes"))
+            if not np.isfinite([x0, y0, r0, dx, dy, droll]).all():
+                raise ValueError(f"Missing or invalid mover settings for {name}")
             return x0 + float(dx), y0 + float(dy), r0 + float(droll) * 1e-6
 
+        if not np.isfinite([qf1_dk1, qd0_dk1]).all():
+            raise ValueError("Current increments must be finite")
         qf1_x, qf1_y, qf1_r = _target("QF1FF", qf1_dx, qf1_dy, qf1_droll)
         qd0_x, qd0_y, qd0_r = _target("QD0FF", qd0_dx, qd0_dy, qd0_droll)
         self.apply_qmag_xyroll(["QF1FF", "QD0FF"], [qf1_x, qd0_x], [qf1_y, qd0_y], [qf1_r, qd0_r], wait=True)
@@ -1430,7 +1188,8 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
                 "dx_um": float(q.get("xact", [np.nan])[idx]),
                 "dy_um": float(q.get("yact", [np.nan])[idx]),
                 "roll_urad": float(q.get("rollact", [np.nan])[idx]) * 1e6,
-                "k1": float(q.get("iact", [np.nan])[idx]),
+                "current_A": float(q["iact"][idx]),
+                "k1": float(q["iact"][idx]),  # Legacy key for the current in A.
             }
         return out
 
@@ -1475,15 +1234,32 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         key = self._normalize_linear_knob_name(knob_name)
         if key not in self._linear_knob_values:
             raise KeyError(f"Unknown linear knob: {knob_name}")
-        self._linear_knob_values[key] = float(value)
-        self.apply_linear_knobs({key: float(value)})
+        if not np.isfinite(value):
+            raise ValueError("Knob value must be finite")
+        values = {**self._linear_knob_values, key: float(value)}
+        if self._manual_position_origin is None:
+            positions = {mag: self._desired_mover_xy(mag)
+                         for mag in self._linear_magnets_for_knobs(values)}
+            if not all(np.isfinite([p["x"], p["y"]]).all() for p in positions.values()):
+                raise RuntimeError("Cannot read the manual linear knob origin")
+            self._manual_position_origin = positions
+        self.apply_linear_knobs(values, base_positions=self._manual_position_origin)
+        self._linear_knob_values = values
 
     def set_nonlinear_knob(self, knob_name: str, value: float):
         key = str(knob_name)
         if key not in self._nonlinear_knob_values:
             raise KeyError(f"Unknown nonlinear knob: {knob_name}")
-        self._nonlinear_knob_values[key] = float(value)
-        self.apply_nonlinear_knobs({key: float(value)})
+        if not np.isfinite(value):
+            raise ValueError("Knob value must be finite")
+        values = {**self._nonlinear_knob_values, key: float(value)}
+        if self._manual_current_origin is None:
+            currents = {mag: self._pv_get(f"{mag}:currentWrite") for mag in self._nonlinear_magnets_for_knobs(values)}
+            if not all(np.isfinite(current) for current in currents.values()):
+                raise RuntimeError("Cannot read the manual nonlinear knob origin")
+            self._manual_current_origin = currents
+        self.apply_nonlinear_knobs(values, base_currents=self._manual_current_origin)
+        self._nonlinear_knob_values = values
 
     def set_corrector_knob(self, knob_name: str, value: float):
         key = str(knob_name)
@@ -1520,12 +1296,18 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
                 dcur[mag] += float(coeff) * float(kval)
         return dict(dcur)
 
+    def _desired_mover_xy(self, mag):
+        pvs = self._mover_pvs(mag)
+        return {axis: self._pv_get(pvs[f"pv_set_{axis}"], default=np.nan) for axis in ("x", "y")}
+
     def _read_linear_magnet_state(self, mag: str):
+        desired = self._desired_mover_xy(mag)
+        pvs = self._mover_pvs(mag)
         return {
-            "x_des": float(self._pv_get(f"{mag}:MAG:DES:X", default=np.nan)),
-            "y_des": float(self._pv_get(f"{mag}:MAG:DES:Y", default=np.nan)),
-            "x_read": float(self._pv_get(f"{mag}:MAG:X", default=np.nan)),
-            "y_read": float(self._pv_get(f"{mag}:MAG:Y", default=np.nan)),
+            "x_des": desired["x"],
+            "y_des": desired["y"],
+            "x_read": self._pv_get(pvs["pv_set_mag_x"], default=np.nan),
+            "y_read": self._pv_get(pvs["pv_set_mag_y"], default=np.nan),
             "current_write": float(self._pv_get(f"{mag}:currentWrite", default=np.nan)),
             "current_read": float(self._pv_get(f"{mag}:currentRead", default=np.nan)),
         }
@@ -1653,75 +1435,24 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         zscan_base_values = dict(origin_state.get("zscan_base_values", {}) or {})
         zscan_mode_label = str(scan_mode_label or origin_state.get("scan_mode_label", "30"))
 
-        if linear_base_positions:
-            raw_target_positions = {
-                str(mag): (
-                    float(item.get("x", np.nan)),
-                    float(item.get("y", np.nan)),
-                )
-                for mag, item in linear_base_positions.items()
-            }
-            target_positions = {
-                mag: (xt, yt)
-                for mag, (xt, yt) in raw_target_positions.items()
-                if np.isfinite(xt) and np.isfinite(yt)
-            }
-            if not target_positions and raw_target_positions:
-                raise RuntimeError("No valid saved linear origins were available.")
-            for mag, (xt, yt) in target_positions.items():
-                self._pv_put(f"{mag}:MAG:DES:X", xt)
-                self._pv_put(f"{mag}:MAG:DES:Y", yt)
-            time.sleep(settle_dt)
-            if use_trim:
-                for mag in target_positions.keys():
-                    self._pv_put(f"{mag}:TRIM", 1)
-                time.sleep(settle_dt)
+        # A combined origin may also move magnets. Check the saved currents
+        # before issuing any command from this snapshot.
+        saved_magnets = origin_state.get("nonlinear_magnets")
+        if saved_magnets is not None and set(saved_magnets) != nonlinear_base_currents.keys():
+            mismatch = set(saved_magnets).symmetric_difference(nonlinear_base_currents)
+            raise ValueError(f"Nonlinear origin magnet list disagrees with saved currents: {sorted(mismatch)}")
+        if nonlinear_base_currents:
+            target_currents = self._validated_nonlinear_targets(
+                nonlinear_base_currents, tol=current_tol, timeout=current_timeout, poll=poll)
 
-            deadline = time.time() + float(pos_timeout)
-            pending = set(target_positions.keys())
-            while pending:
-                done = []
-                for mag in list(pending):
-                    if use_trim:
-                        st = self._pv_get(f"{mag}:TRIM", default=1)
-                        if not np.isfinite(st) or int(st) != 0:
-                            continue
-                    xm = self._pv_get(f"{mag}:MAG:X", default=np.nan)
-                    ym = self._pv_get(f"{mag}:MAG:Y", default=np.nan)
-                    xt, yt = target_positions[mag]
-                    if np.isfinite(xm) and np.isfinite(ym) and abs(float(xm) - xt) <= pos_tol and abs(
-                            float(ym) - yt) <= pos_tol:
-                        done.append(mag)
-                for mag in done:
-                    pending.remove(mag)
-                if not pending:
-                    break
-                if time.time() >= deadline:
-                    raise TimeoutError(f"Restore position timeout. pending={sorted(pending)}")
-                time.sleep(poll)
+        if linear_base_positions:
+            targets = {mag: (float(item.get("x", np.nan)), float(item.get("y", np.nan)))
+                       for mag, item in linear_base_positions.items()}
+            self._move_magnets(targets, {"x": pos_tol, "y": pos_tol}, timeout=pos_timeout,
+                               poll=poll, settle_dt=settle_dt, use_trim=use_trim)
 
         if nonlinear_base_currents:
-            target_currents = {str(mag): float(val) for mag, val in nonlinear_base_currents.items()}
-            for mag, target_i in target_currents.items():
-                if not np.isfinite(target_i):
-                    raise RuntimeError(f"Invalid saved current origin for {mag}")
-                self._pv_put(f"{mag}:currentWrite", target_i)
-
-            deadline = time.time() + float(current_timeout)
-            pending = set(target_currents.keys())
-            while pending:
-                done = []
-                for mag in list(pending):
-                    rb = self._pv_get(f"{mag}:current", default=np.nan)
-                    if np.isfinite(rb) and abs(float(rb) - target_currents[mag]) <= current_tol:
-                        done.append(mag)
-                for mag in done:
-                    pending.remove(mag)
-                if not pending:
-                    break
-                if time.time() >= deadline:
-                    raise TimeoutError(f"Restore current timeout. pending={sorted(pending)}")
-                time.sleep(poll)
+            self._write_nonlinear_currents(target_currents, tol=current_tol, timeout=current_timeout, poll=poll)
 
         if corrector_base_values:
             self.apply_corrector_knobs(
@@ -1744,145 +1475,170 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
                 base_values=target_base,
             )
 
-    def _apply_positions_batch(self, name_to_dxy: dict, *, tol, timeout, poll, settle_dt, use_trim,
-                               base_positions=None):
-        target = {}
-        for mag, (dx, dy) in name_to_dxy.items():
-            pv_des_x = f"{mag}:MAG:DES:X"
-            pv_des_y = f"{mag}:MAG:DES:Y"
-            if isinstance(base_positions, dict) and mag in base_positions:
-                x0 = float(base_positions[mag].get("x", np.nan))
-                y0 = float(base_positions[mag].get("y", np.nan))
-            else:
-                x0 = self._pv_get(pv_des_x, default=np.nan)
-                y0 = self._pv_get(pv_des_y, default=np.nan)
-            if not np.isfinite(x0) or not np.isfinite(y0):
-                raise RuntimeError(f"DES read failed: {pv_des_x} / {pv_des_y}")
-            xt = float(x0) + float(dx)
-            yt = float(y0) + float(dy)
-            target[mag] = (xt, yt)
-            self._pv_put(pv_des_x, xt)
-            self._pv_put(pv_des_y, yt)
+    def _write_mover_pv(self, name, value):
+        status = self._pv_put(name, value)
+        if status is None or status <= 0:
+            raise RuntimeError(f"Mover write failed: {name} = {value}")
 
-        if not target:
+    def _move_magnets(self, targets, tolerances, *, timeout, poll, settle_dt, use_trim=True,
+                      wait=True, max_attempts=1, reset_timed_out_trim=False):
+        """Stage absolute MAG:DES values, then confirm idle TRIM and each requested MAG axis."""
+        if not targets:
+            return
+        limits = (*tolerances.values(), timeout, poll, settle_dt)
+        if not all(np.isfinite(value) and value >= 0 for value in limits):
+            raise ValueError("Mover tolerances and wait intervals must be finite and nonnegative")
+        if not isinstance(max_attempts, (int, np.integer)) or max_attempts < 1:
+            raise ValueError("Mover max_attempts must be a positive integer")
+        for mag, values in targets.items():
+            if len(values) != len(tolerances) or not np.isfinite(values).all():
+                raise ValueError(f"Invalid mover target for {mag}: {values}")
+
+        for mag, values in targets.items():
+            pvs = self._mover_pvs(mag)
+            for axis, value in zip(tolerances, values):
+                self._write_mover_pv(pvs[f"pv_set_{axis}"], value)
+        if not wait:
             return
 
         time.sleep(settle_dt)
-        if use_trim:
-            for mag in target.keys():
-                self._pv_put(f"{mag}:TRIM", 1)
-            time.sleep(settle_dt)
+        pending = dict(targets)
+        for attempt in range(max_attempts):
+            if use_trim:
+                for mag in pending:
+                    self._write_mover_pv(self._mover_pvs(mag)["pv_dotrim"], 1)
+                time.sleep(settle_dt)
 
-        deadline = time.time() + float(timeout)
-        pending = set(target.keys())
-        while pending:
-            done = []
-            for mag in list(pending):
-                if use_trim:
-                    st = self._pv_get(f"{mag}:TRIM", default=1)
-                    if not np.isfinite(st) or int(st) != 0:
-                        continue
-                xm = self._pv_get(f"{mag}:MAG:X", default=np.nan)
-                ym = self._pv_get(f"{mag}:MAG:Y", default=np.nan)
-                if not np.isfinite(xm) or not np.isfinite(ym):
-                    continue
-                xt, yt = target[mag]
-                if abs(float(xm) - xt) <= tol and abs(float(ym) - yt) <= tol:
-                    done.append(mag)
-            for mag in done:
-                pending.remove(mag)
+            trim_states, last = self._wait_for_mover_positions(pending, tolerances, timeout, poll, use_trim)
             if not pending:
                 return
-            if time.time() >= deadline:
-                raise TimeoutError(f"Position timeout. pending={sorted(pending)}")
+
+            # The quadrupole protocol clears a timed-out TRIM. Confirm idle
+            # before sending another trigger, and never reset an unreadable PV.
+            if reset_timed_out_trim:
+                busy = [mag for mag in pending if np.isfinite(trim_states[mag]) and trim_states[mag] != 0]
+                for mag in busy:
+                    self._write_mover_pv(self._mover_pvs(mag)["pv_dotrim"], 0)
+                if busy:
+                    time.sleep(1.0)
+                    for mag in busy:
+                        trim_states[mag] = self._pv_get(self._mover_pvs(mag)["pv_dotrim"], default=np.nan)
+            missing_position = any(not np.isfinite(values).all() for mag, values in last.items() if mag in pending)
+            if attempt + 1 == max_attempts or missing_position or any(trim_states[mag] != 0 for mag in pending):
+                details = {mag: {"target": pending[mag], "read": last.get(mag), "trim": trim_states[mag]}
+                           for mag in pending}
+                raise TimeoutError(f"Mover position unconfirmed ({', '.join(tolerances)}): {details}")
+
+    def _wait_for_mover_positions(self, pending, tolerances, timeout, poll, use_trim):
+        """Remove confirmed movers and report the last readings for the rest."""
+        deadline = time.monotonic() + timeout
+        while True:
+            trim_states = {}
+            last = {}
+            for mag, target in list(pending.items()):
+                pvs = self._mover_pvs(mag)
+                trim = self._pv_get(pvs["pv_dotrim"], default=np.nan) if use_trim else 0
+                trim_states[mag] = trim
+                if trim != 0:
+                    continue
+                actual = tuple(self._pv_get(pvs[f"pv_set_mag_{axis}"], default=np.nan) for axis in tolerances)
+                last[mag] = actual
+                if all(abs(read - desired) <= tol for read, desired, tol
+                       in zip(actual, target, tolerances.values())):
+                    del pending[mag]
+            if not pending or time.monotonic() >= deadline:
+                return trim_states, last
             time.sleep(poll)
 
-    def _apply_currents_batch(self, name_to_di: dict, *, tol, timeout, poll, base_currents=None):
-        target = {}
-        initial = {}
-        for mag, dcur in name_to_di.items():
-            pv_set = f"{mag}:currentWrite"
-            if isinstance(base_currents, dict) and mag in base_currents:
-                cur0 = float(base_currents[mag])
-            else:
-                cur0 = self._pv_get(pv_set, default=np.nan)
-            if not np.isfinite(cur0):
-                raise RuntimeError(f"Current setpoint read failed: {pv_set}")
-            initial[mag] = float(cur0)
-            itarget = float(cur0) + float(dcur)
-            target[mag] = itarget
-            self._pv_put(pv_set, itarget)
+    @staticmethod
+    def _validated_nonlinear_targets(targets, *, tol, timeout, poll):
+        if not all(np.isfinite(value) and value >= 0 for value in (tol, timeout, poll)):
+            raise ValueError("Current tolerance and wait intervals must be finite and nonnegative")
+        currents = {}
+        for mag, value in targets.items():
+            try:
+                current = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Invalid target current for {mag}: {value!r}") from exc
+            if not np.isfinite(current):
+                raise ValueError(f"Invalid target current for {mag}: {current} A")
+            currents[mag] = current
+        return currents
 
-        if not target:
-            return
+    def _write_nonlinear_currents(self, targets, *, tol, timeout, poll, initial=None):
+        """Write prevalidated absolute currents and confirm each physical readback."""
+        for mag, target in targets.items():
+            pv = f"{mag}:currentWrite"
+            status = self._pv_put(pv, target)
+            if status is None or status <= 0:
+                raise RuntimeError(f"Nonlinear current write failed: {pv} = {target} A")
 
-        deadline = time.time() + float(timeout)
-        pending = set(target.keys())
-        drop_zero_limit = 0.02
-        drop_target_limit = max(5.0 * float(tol), 0.1)
+        deadline = time.monotonic() + timeout
+        pending = set(targets)
         last_readback = {}
-
-        def _is_suspicious_zero_drop(mag: str, rb: float) -> bool:
-            init_i = float(initial.get(mag, np.nan))
-            target_i = float(target[mag])
-            near_zero_target = abs(target_i) < drop_target_limit
-            sign_flip_move = (
-                    np.isfinite(init_i)
-                    and abs(init_i) >= drop_target_limit
-                    and abs(target_i) >= drop_target_limit
-                    and np.sign(init_i) != np.sign(target_i)
-            )
-            return bool(
-                abs(target_i) >= drop_target_limit
-                and abs(float(rb)) <= drop_zero_limit
-                and not near_zero_target
-                and not sign_flip_move
-            )
-
         while pending:
-            done = []
-            for mag in list(pending):
+            for mag in tuple(pending):
                 rb = self._pv_get(f"{mag}:current", default=np.nan)
-                if not np.isfinite(rb):
-                    continue
-                last_readback[mag] = float(rb)
-                if abs(float(rb) - target[mag]) <= tol:
-                    done.append(mag)
-            for mag in done:
-                pending.remove(mag)
+                if np.isfinite(rb):
+                    last_readback[mag] = rb
+                    if abs(rb - targets[mag]) <= tol:
+                        pending.remove(mag)
             if not pending:
                 return
-            if time.time() >= deadline:
-                drop_magnets = [
-                    mag for mag in sorted(pending)
-                    if mag in last_readback and _is_suspicious_zero_drop(mag, last_readback[mag])
-                ]
-                if drop_magnets:
-                    raise CurrentDropToZeroError(
-                        "Current readback dropped near 0 A after nonlinear knob apply.",
-                        target={mag: float(target[mag]) for mag in drop_magnets},
-                        readback={mag: float(last_readback.get(mag, np.nan)) for mag in drop_magnets},
-                        magnets=drop_magnets,
-                    )
-                raise TimeoutError(f"Current timeout. pending={sorted(pending)}")
+            if time.monotonic() >= deadline:
+                break
             time.sleep(poll)
+
+        # The optimizer distinguishes a collapse towards zero from an ordinary
+        # timeout. Crossing zero on a commanded polarity change is expected.
+        if initial is not None:
+            threshold = max(5.0 * tol, 0.1)
+            dropped = []
+            for mag in sorted(pending):
+                target = targets[mag]
+                sign_flip = abs(initial[mag]) >= threshold and np.sign(initial[mag]) != np.sign(target)
+                if abs(target) >= threshold and abs(last_readback.get(mag, np.nan)) <= 0.02 and not sign_flip:
+                    dropped.append(mag)
+            if dropped:
+                raise CurrentDropToZeroError(
+                    "Current readback dropped near 0 A after nonlinear knob apply.",
+                    target={mag: targets[mag] for mag in dropped},
+                    readback={mag: last_readback[mag] for mag in dropped}, magnets=dropped,
+                )
+        operation = "Restore current" if initial is None else "Current"
+        raise TimeoutError(f"{operation} timeout. pending={sorted(pending)}")
 
     def apply_linear_knobs(self, knob_values: dict, tol=15, timeout=30.0, poll=0.05, settle_dt=0.5, use_trim=True,
                            base_positions=None):
         dpos = self._build_linear_deltas(knob_values)
-        self._apply_positions_batch(
-            dpos,
-            tol=tol,
-            timeout=timeout,
-            poll=poll,
-            settle_dt=settle_dt,
-            use_trim=use_trim,
-            base_positions=base_positions,
-        )
+        targets = {}
+        for mag, (dx, dy) in dpos.items():
+            base = self._desired_mover_xy(mag) if base_positions is None else base_positions.get(mag, {})
+            targets[mag] = (float(base.get("x", np.nan)) + dx, float(base.get("y", np.nan)) + dy)
+        self._move_magnets(targets, {"x": tol, "y": tol}, timeout=timeout, poll=poll,
+                           settle_dt=settle_dt, use_trim=use_trim)
 
     def apply_nonlinear_knobs(self, knob_values: dict, tol=0.05, timeout=15.0, poll=0.05, base_currents=None):
-        dcur = self._build_nonlinear_deltas(knob_values)
-        self._apply_currents_batch(dcur, tol=tol, timeout=timeout, poll=poll, base_currents=base_currents)
+        deltas = self._build_nonlinear_deltas(knob_values)
+        if not deltas:
+            return
+        initial = {}
+        targets = {}
+        for mag, delta in deltas.items():
+            if base_currents is None:
+                origin = self._pv_get(f"{mag}:currentWrite", default=np.nan)
+            else:
+                origin = base_currents.get(mag)
+            try:
+                current = float(origin)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Invalid nonlinear current origin for {mag}: {origin!r}") from exc
+            if not np.isfinite(current):
+                raise ValueError(f"Invalid nonlinear current origin for {mag}: {current} A")
+            initial[mag] = current
+            targets[mag] = current + delta
+        targets = self._validated_nonlinear_targets(targets, tol=tol, timeout=timeout, poll=poll)
+        self._write_nonlinear_currents(targets, tol=tol, timeout=timeout, poll=poll, initial=initial)
 
     def _move_corrector_knob_absolute(self, knob_name: str, target_value: float, *, timeout=30.0, poll=0.05,
                                       settle_dt=0.1):
@@ -2116,7 +1872,7 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
         return result
 
     def _pv_put(self, pv_name, value):
-        PV(pv_name).put(value)
+        return PV(pv_name).put(value)
 
     def _build_qmag_pv_names(self, mag_name, slacsys_mov_notation=None):
         # slacsys_mov_notation is kept as an explicit hook for future system-specific naming.

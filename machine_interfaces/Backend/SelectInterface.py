@@ -256,6 +256,7 @@ class InterfaceSelectionDialog(QDialog):
             module = importlib.import_module(module_name)
             cls = getattr(module, class_name)
             self.selected_interface = cls()
+            self.selected_interface_name = selected_entry["display_name"]
         except Exception as exc:
             QMessageBox.critical(self, "Interface unavailable", f"{selected_entry['display_name']}: {exc}")
             return

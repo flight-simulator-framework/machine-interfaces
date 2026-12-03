@@ -1,8 +1,8 @@
 import numpy as np
 import time, math,os
-from machine_interfaces.Interfaces.AbstractMachineInterface import AbstractMachineInterface
+from machine_interfaces_atf2.epics_interface import ATF2EpicsInterface
 from machine_interfaces.Backend.EnergyChangeMethod import EnergyChangeMethod
-from epics import PV, ca, caget
+from epics import PV
 
 # Numbered DR:monitors slots; MB20R/MB75R are absent from the live interface list.
 DR_BPM_NAMES = tuple(f"MB{i}R" for i in range(1, 99) if i not in (20, 75))
@@ -133,13 +133,13 @@ class DRBPMReader:
         result["status"] = np.all(np.stack([data["status"] for data in measurements]) == 1, axis=0).astype(int)
         return result
 
-class InterfaceATF2_DR(AbstractMachineInterface):
+class InterfaceATF2_DR(ATF2EpicsInterface):
     def get_name(self):
         return 'ATF2_DR'
 
     def __init__(self, nsamples=1, nominal_intensity=0.1, wfs_intensity=0.125):
         self.nsamples = nsamples
-        self.log = print
+        super().__init__()
         # Bpms and correctors in beamline order
         sequence = [
              'MB1R', 'MB2R', 'ZV1R', 'ZH1R', 'MB3R', 'MB4R', 'ZV2R', 'ZH2R',
@@ -170,18 +170,7 @@ class InterfaceATF2_DR(AbstractMachineInterface):
 
         # ATF2' BPMs Epics names
         # https://atf.kek.jp/atfbin/view/ATF/EPICS_DATABASE
-        monitors = [
-            'MB1R', 'MB2R', 'MB3R', 'MB4R', 'MB5R', 'MB6R', 'MB7R', 'MB8R',
-            'MB9R', 'MB10R', 'MB11R', 'MB12R', 'MB13R', 'MB14R', 'MB15R', 'MB16R', 'MB17R', 'MB18R', 'MB19R','MB21R', 'MB22R',
-            'MB9R', 'MB10R', 'MB11R', 'MB12R', 'MB13R', 'MB14R', 'MB15R', 'MB16R', 'MB17R', 'MB18R', 'MB19R', 'MB21R', 'MB22R',
-            'MB23R', 'MB24R', 'MB25R', 'MB26R', 'MB27R', 'MB28R', 'MB29R', 'MB30R', 'MB31R', 'MB32R', 'MB33R',
-            'MB34R', 'MB35R', 'MB36R', 'MB37R', 'MB38R', 'MB39R', 'MB40R', 'MB41R', 'MB42R', 'MB43R', 'MB44R', 'MB45R',
-            'MB46R', 'MB47R', 'MB48R', 'MB49R', 'MB50R', 'MB51R', 'MB52R', 'MB53R', 'MB54R', 'MB55R', 'MB56R', 'MB57R',
-            'MB58R', 'MB59R', 'MB60R', 'MB61R', 'MB62R', 'MB63R', 'MB64R', 'MB65R', 'MB66R', 'MB67R', 'MB68R', 'MB69R',
-            'MB70R', 'MB71R', 'MB72R', 'MB73R', 'MB74R', 'MB76R', 'MB77R', 'MB78R', 'MB79R', 'MB80R', 'MB81R', 'MB82R',
-            'MB83R', 'MB84R', 'MB85R', 'MB86R', 'MB87R', 'MB88R', 'MB89R', 'MB90R', 'MB91R', 'MB92R', 'MB93R', 'MB94R',
-            'MB95R', 'MB96R', 'MB97R', 'MB98R'
-        ]
+        monitors = DR_BPM_NAMES
         # monitors = ['MB1R', 'MB3R', 'MB4R', 'MB5R', 'MB7R', 'MB8R', 'MB9R', 'MB10R', 'MB11R', 'MB12R', 'MB13R', 'MB14R',
         #             'MB15R', 'MB16R', 'MB18R', 'MB21R', 'MB22R', 'MB24R', 'MB25R', 'MB26R', 'MB27R', 'MB28R', 'MB29R',
         #             'MB31R', 'MB33R', 'MB34R', 'MB35R', 'MB36R', 'MB37R', 'MB38R', 'MB40R', 'MB41R', 'MB42R', 'MB43R',
@@ -259,11 +248,6 @@ class InterfaceATF2_DR(AbstractMachineInterface):
         self.bpms = [string for string in self.sequence if not string.lower().startswith('z')]
         self.corrs = [string for string in self.sequence if string.lower().startswith('z')]
         self.screens = []
-        # Bunch current monitors
-        self.ict_names = [
-            'gun:GUNcharge', 'l0:L0charge', 'linacbt:LNEcharge', 'linacbt:BTMcharge',
-            'ext:EXTcharge', 'linacbt:BTEcharge', 'BIM:DR:nparticles', 'BIM:IP:nparticles'
-        ]
         self.nominal_laser_intensity = nominal_intensity
         self.test_laser_intensity = wfs_intensity
         self.energy_frequency_offset_khz = 4.0
@@ -319,35 +303,6 @@ class InterfaceATF2_DR(AbstractMachineInterface):
             except ValueError:
                 continue
         return [s_pos.get(name, np.nan) for name in names]
-
-    @staticmethod
-    def make_safe_float(value, default = np.nan): #so even if pv returns none, empty array or whatever, interface still works
-        try:
-            if value is None:
-                return float(default)
-            arr = np.asarray(value)
-            if arr.size == 0:
-                return float(default)
-            return float(arr.flat[0])
-        except Exception:
-            return float(default)
-
-    def _wait_for_pv_readback(self, pv_name, target, tolerance=1e-3, timeout=10.0):
-        return self._wait_for_readback(lambda: self.make_safe_float(PV(pv_name).get(), default=np.nan), target, description=pv_name, tolerance=tolerance, timeout=timeout)
-
-    def _valid_pv_value(self, pv_names, default = np.nan):
-        for pv_name in pv_names:
-            try:
-                value = caget(pv_name)
-            except Exception:
-                continue
-            value = self.make_safe_float(value, default = np.nan)
-            if np.isfinite(value):
-                return value
-        return float(default)
-
-    def _pv_readback(self, pv_name):
-        return lambda: self.make_safe_float(PV(pv_name).get(), default=np.nan)
 
     def change_energy(self, method = EnergyChangeMethod.DEFAULT):
         if method == EnergyChangeMethod.DEFAULT:
@@ -464,29 +419,6 @@ class InterfaceATF2_DR(AbstractMachineInterface):
             target_disp_x.append(dx)
             target_disp_y.append(dy)
         return target_disp_x, target_disp_y
-
-    def get_icts(self, names=None):
-        self.log("Reading ict's...")
-        charge = []
-        for ict in self.ict_names:
-            pv = PV(f'{ict}')
-            if 0: # Reading the icts is time consuming and unnecessary for SysID and BBA
-                charge.append(pv.get())
-            else:
-                charge.append(1.0)
-        icts = {
-            "names": self.ict_names,
-            "charge": np.array(charge),
-        }
-        if isinstance(names, str):
-            names = [names]
-        if names is not None:
-            idx = [i for i, s in enumerate(icts["names"]) if s in names]
-            icts = {
-                "names": [icts["names"][i] for i in idx],
-                "charge": np.asarray(icts["charge"])[idx],
-            }
-        return icts
 
     def get_correctors(self, names=None):
         self.log("Reading correctors' strengths...")
@@ -616,59 +548,7 @@ class InterfaceATF2_DR(AbstractMachineInterface):
             raise ValueError("len(names) != len(values) in set_sextupoles")
         for name, value in zip(names, values):
             self._pv_put(f"{name}:currentWrite", float(value))
-            self._wait_for_corrector_readback(name, value)
-
-    def _wait_for_corrector_readback(self, corrector, target, tolerance=1e-4, timeout=1.0, poll_interval=0.05):
-        readback_pv = PV(f'{corrector}:currentRead')
-        t0 = time.perf_counter()
-        last_value = np.nan
-        while time.perf_counter() - t0 < timeout:
-            try:
-                last_value = self.make_safe_float(readback_pv.get(), default=np.nan)
-            except Exception:
-                last_value = np.nan
-            if np.isfinite(last_value) and abs(last_value - float(target)) <= tolerance:
-                return True
-            time.sleep(poll_interval)
-        self.log(
-            f'Warning: {corrector}:currentRead did not reach target {float(target):.6g} '
-            f'within {timeout:.2f}s. Last readback = {last_value:.6g}'
-        )
-        return False
-
-    def set_correctors(self, names, corr_vals):
-        if isinstance(names, str):
-            names = [names]
-        if not isinstance(corr_vals, (list, tuple, np.ndarray)):
-            corr_vals = [corr_vals]
-        if len(names) != len(corr_vals):
-            self.log('Error: len(names) != len(corr_vals) in set_correctors(names, corr_vals)')
-            return
-        def attempt():
-            confirmed = True
-            for corrector, corr_val in zip(names, corr_vals):
-                PV(f'{corrector}:currentWrite').put(corr_val)
-                confirmed &= self._wait_for_corrector_readback(corrector, corr_val)
-            return confirmed
-        return self._retry(attempt, ", ".join(names))
-
-    def vary_correctors(self, names, corr_vals):
-        if isinstance(names, str):
-            names = [names]
-        if not isinstance(corr_vals, (list, tuple, np.ndarray)):
-            corr_vals = [corr_vals]
-        if len(names) != len(corr_vals):
-            self.log('Error: len(names) != len(corr_vals) in vary_correctors(names, corr_vals)')
-            return
-        for corrector, corr_val in zip(names, corr_vals):
-            pv_des = PV(f'{corrector}:currentWrite')
-            curr_val = self.make_safe_float(pv_des.get(), default=np.nan)
-            if not np.isfinite(curr_val):
-                self.log(f'Warning: could not read current value for {corrector}; skipping.')
-                continue
-            target = curr_val + float(corr_val)
-            pv_des.put(target)
-            self._wait_for_corrector_readback(corrector, target)
+            self._wait_for_magnet_readback(name, value)
 
     '''
     SATO-SAN'S METHODS:

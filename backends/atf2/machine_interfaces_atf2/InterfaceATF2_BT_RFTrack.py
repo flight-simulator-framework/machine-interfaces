@@ -67,6 +67,8 @@ def _read_tfs_rows(path: Path) -> list[dict[str, float | str]]:
 class InterfaceATF2_BT_RFTrack(AbstractMachineInterface):
     """Corrector-capable 1.3 GeV/c BT model built from the SAD lattice."""
 
+    target_dispersion_unit = "mm"
+
     def get_name(self):
         return "ATF2_BT_RFT"
 
