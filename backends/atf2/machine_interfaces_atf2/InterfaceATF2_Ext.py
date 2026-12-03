@@ -1976,7 +1976,22 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
             "ict_average": float(save_ict_average),
         }
 
-    def get_ipbsm_full(self, timeout=300, file_wait=330.0, poll=0.1, start_return_timeout=5.0, start_to_finish_wait=1.0):
+    def get_ipbsm_full(self, timeout=300, file_wait=330.0, poll=0.1, start_return_timeout=5.0, start_to_finish_wait=1.0, *, checkpoint=None):
+        interrupted = None
+        def check_until(deadline, *, scan_active=False):
+            nonlocal interrupted
+            if checkpoint is None or interrupted is not None:
+                return deadline
+            started = time.monotonic()
+            try:
+                checkpoint()
+            except InterruptedError as exc:
+                if not scan_active:
+                    raise
+                # Finish the outstanding start/finish handshake before leaving.
+                interrupted = exc
+            return deadline + (time.monotonic() - started)
+
         with self._ipbsm_lock:
             try:
                 prev_mtime = os.path.getmtime(self.datafile)
@@ -1986,9 +2001,12 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
             trigger_pv_name = "IPBSM:FringeScan:RemoteScanStart"
             end_pv_name = "IPBSM:FringeScan:RemoteScanFinish"
 
+            if checkpoint is not None:
+                checkpoint()
             self.pv_trigger.put(1)
             t_start_deadline = time.time() + float(start_return_timeout)
             while True:
+                t_start_deadline = check_until(t_start_deadline, scan_active=True)
                 v_start = self._pv_get(trigger_pv_name, default=np.nan, timeout=0.7)
                 if np.isfinite(v_start) and int(v_start) == 0:
                     break
@@ -2017,6 +2035,7 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
 
             t_deadline = time.time() + float(timeout)
             while True:
+                t_deadline = check_until(t_deadline, scan_active=True)
                 v = self._pv_get(end_pv_name, default=np.nan, timeout=0.7)
                 if np.isfinite(v) and int(v) == 1:
                     break
@@ -2027,6 +2046,8 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
                 time.sleep(poll)
 
             self.pv_end.put(0)
+            if interrupted is not None:
+                raise interrupted
 
             t_file_deadline = time.time() + float(file_wait)
             try:
@@ -2037,6 +2058,7 @@ class InterfaceATF2_Ext(AbstractMachineInterface):
 
             last_seen_mtime = prev_mtime
             while True:
+                t_file_deadline = check_until(t_file_deadline)
                 try:
                     mtime = os.path.getmtime(self.datafile)
                 except FileNotFoundError:
