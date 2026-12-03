@@ -218,6 +218,7 @@ class SaveOrLoad():
             "is_triangular" : is_triangular,
             "is_jitter_subtraction_checked": is_jitter_subtraction_checked,
             "bpm_weights" : bpm_weights,
+            "corrector_weights": getattr(self, "corrector_weights", {}),
             "data_dirs": {k: (self._expand_data_path(v["dir"]) if v else None)
                           for k, v in self._data_dirs.items()},
         }
@@ -520,11 +521,11 @@ class SaveOrLoad():
             QMessageBox.warning(self, "Load session settings", f"Could not load session:\n{e}")
             return
 
-    def load_session_settings(self):
+    def load_session_settings(self, folder=None):
         default_dir = f"~/CERN-Flight_Simulator-Data/"
         default_dir = os.path.expanduser(os.path.expandvars(default_dir))
         os.makedirs(default_dir, exist_ok=True)
-        folder = QFileDialog.getExistingDirectory(self, "Select database", default_dir)
+        folder = folder or QFileDialog.getExistingDirectory(self, "Select database", default_dir)
         if not folder:
             return
         if hasattr(self, "session_database_3"):
@@ -572,6 +573,7 @@ class SaveOrLoad():
         paths = settings.get("data_dirs") or {}
         for key, path in paths.items():
             if not path:
+                self._data_dirs[key] = None
                 continue
             path = os.path.expanduser(os.path.expandvars(path))
             info = self._find_useful_files(path)
@@ -607,6 +609,11 @@ class SaveOrLoad():
             for i in range(self.bpms_list.count()):
                 item = self.bpms_list.item(i)
                 self._update_bpm_weights(item)
+
+        if "corrector_weights" in settings and hasattr(self, "corrector_weights"):
+            self.corrector_weights.update({str(k): float(v) for k, v in settings["corrector_weights"].items()})
+            for i in range(self.correctors_list.count()):
+                self._update_corrector_weights(self.correctors_list.item(i))
 
         data_dirs = settings.get("data_dirs") or {}
         if hasattr(self, "trajectory_response_3"):
@@ -725,6 +732,7 @@ class SaveOrLoad():
             "is_triangular": is_triangular,
             "is_jitter_subtraction_checked": is_jitter_subtraction_checked,
             "bpm_weights": bpm_weights,
+            "corrector_weights": getattr(self, "corrector_weights", {}),
             "data_dirs": {
                 k: (self._expand_data_path(v["dir"]) if v else None)
                 for k, v in self._data_dirs.items()
@@ -788,6 +796,7 @@ class SaveOrLoad():
             "nsamples": int(self.interface.nsamples),
             "rcond": rcond,
             "beta": beta,
+            "corrector_weights": getattr(self, "corrector_weights", {}),
             "max_horizontal_current": self.max_horizontal_current_spinbox.value(),
             "max_vertical_current": self.max_vertical_current_spinbox.value(),
             "is_triangular": bool(self.triangular_checkbox.isChecked()),
@@ -900,6 +909,12 @@ class SaveOrLoad():
         self.restore_state = None
         self._loading_func(self.correctors_list, "correctors.txt", "Load Correctors", use_dialog=False, base_dir=folder)
         self._loading_func(self.bpms_list, "bpms.txt", "Load BPMs", use_dialog=False, base_dir=folder)
+        if hasattr(self, "corrector_weights"):
+            self.corrector_weights = {str(k): float(v) for k, v in settings.get("corrector_weights", {}).items()}
+            for i in range(self.correctors_list.count()):
+                self._update_corrector_weights(self.correctors_list.item(i))
+            self._R_matrix = None
+            self.current_delta = None
         if "rcond" in settings:
             self.pinv_edit.setText(str(settings["rcond"]))
         if "beta" in settings:
