@@ -26,6 +26,7 @@ class InterfaceATF2_Ext(ATF2EpicsInterface):
         import RF_Track as rft
         from machine_interfaces_atf2.InterfaceATF2_Ext_RFTrack import InterfaceATF2_Ext_RFTrack
         super().__init__()
+        self.log = print
         self.screen_backgrounds = {}
         self.nsamples = nsamples
         self.bpm_sample_interval_s = 0.5
