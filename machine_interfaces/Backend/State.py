@@ -122,9 +122,9 @@ class State:
         tmit_all = np.asarray(bpms['tmit'], dtype=float)
         signal = np.abs(tmit_all)
         reference_signal = np.nanmedian(signal, axis=0)
-        valid_signal = (np.isfinite(signal) & (signal > 0) & (signal >= 0.5 * reference_signal)) & (signal > 0) & (signal >= 0.5 * reference_signal))
-      
- tmit_all = np.where(valid_signal, tmit_all, np.nan)
+        #valid_signal = (np.isfinite(signal) & (signal > 0) & (signal >= 0.5 * reference_signal)) & (signal > 0) & (signal >= 0.5 * reference_signal))
+        valid_signal = np.isfinite(signal)
+        tmit_all = np.where(valid_signal, tmit_all, np.nan)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             x_all = reject_large_outliers(np.where(valid_signal, np.asarray(bpms['x'], dtype=float), np.nan))
