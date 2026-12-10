@@ -134,6 +134,15 @@ class State:
             stdy = np.nanstd(y_all, axis=0)  # mm
             tmit = np.nanmean(tmit_all, axis=0)
         nshots = int(np.shape(x_all)[0])
+        # Counts differ by BPM and plane after signal/outlier rejection.
+        # Keep historical population std fields; expose unbiased mean errors
+        # separately. One surviving sample cannot estimate uncertainty.
+        nvalid_x = np.sum(np.isfinite(x_all), axis=0)
+        nvalid_y = np.sum(np.isfinite(y_all), axis=0)
+        semx = np.full(stdx.shape, np.nan)
+        semy = np.full(stdy.shape, np.nan)
+        np.divide(stdx, np.sqrt(np.maximum(nvalid_x - 1, 0)), out=semx, where=nvalid_x > 1)
+        np.divide(stdy, np.sqrt(np.maximum(nvalid_y - 1, 0)), out=semy, where=nvalid_y > 1)
         faulty = np.isnan(x) | np.isnan(y) | ((x == 0.0) & (y == 0.0))
         x[faulty] = np.nan
         y[faulty] = np.nan
@@ -147,6 +156,10 @@ class State:
             "faulty": faulty,
             "nbpms": len(bpms["names"]),
             "nshots": nshots,
+            "nvalid_x": nvalid_x,
+            "nvalid_y": nvalid_y,
+            "semx": semx,
+            "semy": semy,
         }
         return orbit
 
